@@ -1,0 +1,348 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import https from 'node:https';
+import path from 'node:path';
+
+import express from 'express';
+import pg from 'pg';
+import { Server as SocketIOServer } from 'socket.io';
+
+import devicesConfig from './config/devices.json' with { type: 'json' };
+import Server from './lib/Server.js';
+import { Position } from './lib/Message.js';
+
+const { Pool } = pg;
+
+// 1. Geräte & aktive Positionen
+const devices = new Map(Object.entries(devicesConfig));
+const lastPositions = new Map();
+
+// Mehrbenutzer-Map aus OT_HTTP_USERS ("user1:pass1,user2:pass2") laden
+const otUsers = new Map(
+  (process.env.OT_HTTP_USERS ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.includes(':'))
+    .map((entry) => {
+      const idx = entry.indexOf(':');
+      return [entry.slice(0, idx), entry.slice(idx + 1)];
+    })
+);
+
+// 2. PostgreSQL Connection Pool
+const gpxdb = new Pool({
+  host: process.env.DB_HOST ?? 'localhost',
+  user: process.env.DB_USER ?? 'anonym',
+  password: process.env.DB_PASSWORD ?? 'anonym',
+  database: process.env.DB_NAME ?? 'anonym',
+  port: Number(process.env.DB_PORT) || 5432,
+  ssl: { rejectUnauthorized: false },
+});
+
+gpxdb.on('error', (err) => console.error('gpxdb error =>', err.stack));
+
+// 3. HTTPS & Socket.IO Setup (Port 5003)
+const httpsOptions = {
+  key: fs.readFileSync(path.join(import.meta.dirname, 'certs', 'privkey.pem')),
+  cert: fs.readFileSync(path.join(import.meta.dirname, 'certs', 'fullchain.pem')),
+};
+
+const httpsServer = https.createServer(httpsOptions);
+const ios = new SocketIOServer(httpsServer, {
+  cors: {
+    origin: 'https://gpstracker.visionminds.eu',
+    methods: ['GET', 'POST'],
+    allowedHeaders: ['content-type'],
+  },
+});
+
+httpsServer.on('error', (err) => console.error('https error =>', err.stack));
+ios.on('error', (err) => console.error('ios error =>', err.stack));
+
+function getActiveTrackers() {
+  const cutoffMs = Date.now() - 3600 * 1000;
+  const active = [];
+
+  for (const [imei, position] of lastPositions.entries()) {
+    if (position.date.getTime() > cutoffMs) {
+      active.push({
+        imei,
+        name: devices.get(imei)?.name ?? imei,
+        position,
+      });
+    } else {
+      lastPositions.delete(imei);
+    }
+  }
+  return active;
+}
+
+ios.on('connection', (socket) => {
+  console.log('socket.io webclient connected (https):', socket.handshake.address);
+  socket.emit('status', getActiveTrackers());
+});
+
+httpsServer.listen(5003, () => {
+  console.log('Listening for socket.io webclients on port (https): 5003');
+});
+
+// 4. Zentrale Positionsverarbeitung (TCP, Tasker & OwnTracks)
+async function processPosition(position, { extensions = null } = {}) {
+  if (!position?.fix) return;
+
+  const device = devices.get(position.imei);
+  const dataPackageId = device?.id_datapackage ?? 592;
+  const timestampSec = Math.floor(position.date.getTime() / 1000);
+
+  try {
+    await gpxdb.query({
+      text: `INSERT INTO trkpts("desc", "lat", "lon", "time", "timeint", "ele", "id_datapackage", "extensions")
+             VALUES ($1::text, $2::real, $3::real, $4, $5::bigint, $6::real, $7::bigint, $8::text)`,
+      values: [
+        position.imei,
+        position.lat,
+        position.lng,
+        position.date.toISOString(),
+        timestampSec,
+        position.ele,
+        dataPackageId,
+        extensions,
+      ],
+    });
+  } catch (err) {
+    console.error('DB insert error =>', err);
+  }
+
+  const previous = lastPositions.get(position.imei);
+  if (!previous || position.date > previous.date) {
+    position.raw = null;
+    position.eventText = 'online';
+    lastPositions.set(position.imei, position);
+
+    ios.emit('position', position);
+  }
+}
+
+// 5. TCP Tracker Server (Port 5005 + x)
+const trackerServer = new Server({
+  heartbeat_interval: 300,
+  tracking_interval: 20,
+  tracker_baseport: 5005,
+});
+
+trackerServer.on('error', (err, data, tracker) => {
+  console.error('server error =>', err, { data, imei: tracker?.imei });
+});
+
+trackerServer.on('listen', (proto, port) => {
+  console.log(`Listening for ${proto} on port ${port}`);
+});
+
+trackerServer.on('position', async (position) => {
+  await processPosition(position);
+});
+
+const maintenanceTimer = setInterval(() => {
+  ios.emit('status', getActiveTrackers());
+}, 30_000);
+
+// 6. HTTPS POST Endpoints auf Port 5004 (OwnTracks & Tasker)
+function authenticateBasicUser(req) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader?.startsWith('Basic ')) return null;
+
+  const decoded = Buffer.from(authHeader.slice(6).trim(), 'base64').toString('utf8');
+  const separatorIdx = decoded.indexOf(':');
+  if (separatorIdx === -1) return null;
+
+  const username = decoded.slice(0, separatorIdx);
+  const password = decoded.slice(separatorIdx + 1);
+  const expectedPassword = otUsers.get(username);
+
+  if (!expectedPassword) return null;
+
+  const passBuf = Buffer.from(password);
+  const expectedBuf = Buffer.from(expectedPassword);
+
+  if (passBuf.length !== expectedBuf.length) return null;
+  if (!crypto.timingSafeEqual(passBuf, expectedBuf)) return null;
+
+  return username;
+}
+
+async function readJsonBody(req) {
+  const chunks = [];
+  for await (const chunk of req) {
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8');
+  return { raw, data: JSON.parse(raw) };
+}
+
+// Endpunkt A: OwnTracks HTTP (POST /pub) mit Multi-User Basic Auth
+async function handleOwnTracksPost(req, res, reqUrl) {
+  const authUser = authenticateBasicUser(req);
+  if (!authUser) {
+    res.writeHead(401, {
+      'WWW-Authenticate': 'Basic realm="OwnTracks"',
+      'Content-Type': 'application/json; charset=utf-8',
+    });
+    res.end(JSON.stringify({ error: 'Unauthorized' }));
+    return;
+  }
+
+  const { raw, data } = await readJsonBody(req);
+
+  if (data?._type === 'location' || data?._type === 'transition') {
+    const deviceId =
+      req.headers['x-limit-d'] ??
+      reqUrl.searchParams.get('d') ??
+      data.tid ??
+      'default';
+
+    // Schlüssel für devices.json: "<authUser>/<deviceId>" (oder topic ohne "owntracks/")
+    const identifier =
+      typeof data.topic === 'string' && data.topic.length > 0
+        ? data.topic.replace(/^owntracks\//, '')
+        : `${authUser}/${deviceId}`;
+
+    const lat = Number(data.lat);
+    const lng = Number(data.lon);
+    const hasFix = Number.isFinite(lat) && Number.isFinite(lng);
+    const speedKmh = Number(data.vel) || 0;
+
+    const position = new Position({
+      raw,
+      imei: identifier,
+      lat: hasFix ? lat : -1.0,
+      lng: hasFix ? lng : -1.0,
+      fix: hasFix,
+      date: Number.isFinite(Number(data.tst)) ? new Date(Number(data.tst) * 1000) : new Date(),
+      ele: Math.round(Number(data.alt) || 0),
+      bearing: Number(data.cog) || 0,
+      hdop: Number(data.acc) || 0,
+      speed: {
+        knots: Math.round(speedKmh / 1.852),
+        kmh: Math.round(speedKmh),
+        mph: Math.round(speedKmh / 1.609344),
+      },
+      eventText: 'online',
+    });
+
+    await processPosition(position, { extensions: raw });
+  }
+
+  // OwnTracks erwartet HTTP 200 mit einem JSON-Array (leer oder Remote-Commands)
+  const responseBody = '[]';
+  res.writeHead(200, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(responseBody),
+  });
+  res.end(responseBody);
+}
+
+// Endpunkt B: Bisheriger Tasker HTTPS-POST (POST / oder POST /tasker)
+async function handleTaskerPost(req, res) {
+  const { raw, data } = await readJsonBody(req);
+
+  const position = new Position({
+    raw,
+    imei: data.imei,
+    lat: Number(data.lat),
+    lng: Number(data.lng),
+    fix: true,
+    date: new Date(Number(data.times) * 1000),
+    ele: Math.round(Number(data.ele) || 0),
+    eventText: 'online',
+  });
+
+  await processPosition(position, { extensions: raw });
+
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('OK');
+}
+
+// Gemeinsamer HTTPS-Listener auf Port 5004
+const httpsTracker = https.createServer(httpsOptions, async (req, res) => {
+  if (req.method !== 'POST') {
+    res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Method Not Allowed');
+    return;
+  }
+
+  const reqUrl = new URL(req.url, `https://${req.headers.host || 'localhost'}`);
+
+  try {
+    if (reqUrl.pathname === '/pub' || reqUrl.pathname === '/owntracks') {
+      await handleOwnTracksPost(req, res, reqUrl);
+    } else if (reqUrl.pathname === '/' || reqUrl.pathname === '/tasker') {
+      await handleTaskerPost(req, res);
+    } else {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not Found');
+    }
+  } catch (err) {
+    console.error(`httpsTracker error (${reqUrl.pathname}) =>`, err);
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Bad Request');
+  }
+});
+
+httpsTracker.on('error', (err) => console.error('httpsTracker error =>', err.stack));
+httpsTracker.listen(5004, () => {
+  console.log('Listening on port (https) 5004: OwnTracks (/pub) & Tasker (/)');
+});
+
+// 7. Express Static Webinterface (Port 5001)
+const webapp = express();
+webapp.use('/', express.static(path.join(import.meta.dirname, 'www')));
+const webappServer = webapp.listen(5001, () => {
+  console.log('Static webinterface started on port (http): 5001');
+});
+
+// 8. Graceful Shutdown (SIGINT / SIGTERM)
+let isShuttingDown = false;
+
+const closeHttpServer = (srv) =>
+  new Promise((resolve) => {
+    if (!srv.listening) return resolve();
+    srv.close(() => resolve());
+  });
+
+async function shutdown(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+
+  console.log(`\nReceived ${signal}. Starting graceful shutdown...`);
+  clearInterval(maintenanceTimer);
+
+  const forceExitTimer = setTimeout(() => {
+    console.error('Graceful shutdown timed out. Forcing exit.');
+    process.exit(1);
+  }, 10_000);
+  forceExitTimer.unref();
+
+  try {
+    await trackerServer.close();
+    console.log('Tracker TCP servers closed.');
+
+    await new Promise((resolve) => ios.close(() => resolve()));
+    await Promise.all([
+      closeHttpServer(httpsServer),
+      closeHttpServer(httpsTracker),
+      closeHttpServer(webappServer),
+    ]);
+    console.log('HTTP/HTTPS & Socket.IO servers closed.');
+
+    await gpxdb.end();
+    console.log('PostgreSQL pool closed.');
+
+    process.exit(0);
+  } catch (err) {
+    console.error('Error during shutdown:', err);
+    process.exit(1);
+  }
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

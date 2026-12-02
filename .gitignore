@@ -1,0 +1,28 @@
+# Abhängigkeiten
+node_modules/
+
+# Umgebungsvariablen & Geheimnisse
+.env
+.env.*
+!.env.example
+
+# SSL-Zertifikate & private Schlüssel
+certs/*.pem
+certs/*.key
+certs/*.crt
+
+# Echte Gerätekonfiguration (falls IMEIs nicht ins Repository sollen)
+config/*.json
+!config/devices.example.json
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Betriebssystem & Editoren
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

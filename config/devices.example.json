@@ -1,0 +1,14 @@
+{
+  "imei_1": {
+    "name": "MT90a",
+    "id_datapackage": 49
+  },
+  "imei_2": {
+    "name": "MT90b",
+    "id_datapackage": 52
+  },
+  "imei_3": {
+    "name": "Nokia5",
+    "id_datapackage": 87
+  }
+}
