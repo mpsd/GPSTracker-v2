@@ -1,6 +1,8 @@
 # Abhängigkeiten
 node_modules/
 
+*.bkp
+
 # Umgebungsvariablen & Geheimnisse
 .env
 .env.*
@@ -19,6 +21,10 @@ config/*.json
 logs/
 *.log
 npm-debug.log*
+
+# Specific directories
+certs/
+www/
 
 # Betriebssystem & Editoren
 .DS_Store
