@@ -1,14 +1,28 @@
 {
   "imei_1": {
     "name": "MT90a",
-    "id_datapackage": 49
+    "tid": "MA", // optional
+    "id_datapackage": 49,
+    "offset_m": {
+      "east":  0,
+      "north": 0
+    }
   },
   "imei_2": {
     "name": "MT90b",
-    "id_datapackage": 52
+    "tid: "MB",
+    "id_datapackage": 52,
+    "offset_m": {
+      "east":  0,
+      "north": 0
+    }
   },
   "imei_3": {
     "name": "Nokia5",
-    "id_datapackage": 87
+    "id_datapackage": 87,
+    "offset_m": {
+      "east":  0,
+      "north": 0
+    }
   }
 }

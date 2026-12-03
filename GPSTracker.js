@@ -87,10 +87,31 @@ httpsServer.listen(5003, () => {
 });
 
 // 4. Zentrale Positionsverarbeitung (TCP, Tasker & OwnTracks)
+// Hilfsfunktion: Meter-Offset (Ost/Nord) in WGS84-Grad umrechnen
+function applyOffsetCalibration(position, device) {
+  const offset = device?.offset_m;
+  if (!offset) return;
+
+  const eastMeters = Number(offset.east) || 0;
+  const northMeters = Number(offset.north) || 0;
+  if (eastMeters === 0 && northMeters === 0) return;
+
+  const earthRadiusMeters = 6_378_137;
+  const dLat = (northMeters / earthRadiusMeters) * (180 / Math.PI);
+  const dLon =
+    (eastMeters / (earthRadiusMeters * Math.cos((position.lat * Math.PI) / 180))) *
+    (180 / Math.PI);
+
+  position.lat = Number((position.lat + dLat).toFixed(6));
+  position.lng = Number((position.lng + dLon).toFixed(6));
+}
+
 async function processPosition(position, { extensions = null } = {}) {
   if (!position?.fix) return;
 
   const device = devices.get(position.imei);
+  applyOffsetCalibration(position, device); 
+
   const dataPackageId = device?.id_datapackage ?? 592;
   const timestampSec = Math.floor(position.date.getTime() / 1000);
 
@@ -126,7 +147,7 @@ async function processPosition(position, { extensions = null } = {}) {
 // 5. TCP Tracker Server (Port 5005 + x)
 const trackerServer = new Server({
   heartbeat_interval: 300,
-  tracking_interval: 20,
+  tracking_interval: 30,  // 30s -> wird als A12,3 an den P99G gesendet
   tracker_baseport: 5005,
 });
 
@@ -142,11 +163,74 @@ trackerServer.on('position', async (position) => {
   await processPosition(position);
 });
 
+trackerServer.on('packet.out', (packet, tracker) => {
+  console.debug(`[TX -> ${tracker.protocol.NAME} | ${tracker.imei}]`, packet.trim());
+});
+
+trackerServer.on('message', (message, tracker) => {
+  if (message.command !== tracker.protocol.COMMAND.AUTOMATIC_EVENT_REPORT) {
+    console.debug(
+      `[RX <- ${tracker.protocol.NAME} | ${message.imei}] cmd=${message.command} (${message.commandText}) status=${message.event}`
+    );
+  }
+});
+
 const maintenanceTimer = setInterval(() => {
   ios.emit('status', getActiveTrackers());
 }, 30_000);
 
 // 6. HTTPS POST Endpoints auf Port 5004 (OwnTracks & Tasker)
+// Erzeugt das OwnTracks-JSON-Array mit aktiven Freunden (inkl. P99G/Tasker/OwnTracks)
+function buildOwnTracksFriendsResponse(excludeIdentifier) {
+  const activeTrackers = getActiveTrackers();
+  const payload = [];
+
+  for (const tracker of activeTrackers) {
+    // Das anfragende Gerät selbst nicht als eigenen Freund zurückgeben
+    if (tracker.imei === excludeIdentifier) continue;
+
+    const deviceCfg = devices.get(tracker.imei);
+    const displayName = deviceCfg?.name ?? tracker.imei;
+
+    // Topic im Format "owntracks/<user>/<device>" sicherstellen
+    const topic = tracker.imei.includes('/')
+      ? `owntracks/${tracker.imei}`
+      : `owntracks/tracker/${tracker.imei}`;
+
+    // 2-stellige Tracker-ID (tid) ermitteln
+    const rawTid =
+      deviceCfg?.tid ?? String(displayName).replace(/[^a-zA-Z0-9]/g, '').slice(0, 2);
+    const tid = (rawTid || 'TR').toUpperCase().slice(0, 2);
+
+    const pos = tracker.position;
+
+    // 1. Positions-Objekt (_type: "location")
+    payload.push({
+      _type: 'location',
+      topic,
+      tid,
+      lat: pos.lat,
+      lon: pos.lng,
+      tst: Math.floor(pos.date.getTime() / 1000),
+      alt: Math.round(pos.ele || 0),
+      vel: Math.round(pos.speed?.kmh || 0),
+      cog: Math.round(pos.bearing || 0),
+      ...(pos.hdop > 0 ? { acc: Math.round(pos.hdop) } : {}),
+    });
+
+    // 2. Namenskarte (_type: "card") für Klarnamen in der OwnTracks-Freundesliste
+    payload.push({
+      _type: 'card',
+      topic,
+      tid,
+      name: displayName,
+    });
+  }
+
+  return payload;
+}
+
+
 function authenticateBasicUser(req) {
   const authHeader = req.headers.authorization;
   if (!authHeader?.startsWith('Basic ')) return null;
@@ -179,7 +263,7 @@ async function readJsonBody(req) {
   return { raw, data: JSON.parse(raw) };
 }
 
-// Endpunkt A: OwnTracks HTTP (POST /pub) mit Multi-User Basic Auth
+// Endpunkt A: OwnTracks HTTP (POST /pub oder /owntracks) mit Multi-User Basic Auth
 async function handleOwnTracksPost(req, res, reqUrl) {
   const authUser = authenticateBasicUser(req);
   if (!authUser) {
@@ -191,49 +275,64 @@ async function handleOwnTracksPost(req, res, reqUrl) {
     return;
   }
 
-  const { raw, data } = await readJsonBody(req);
+  // Aktuelle Geräte-ID schon vorab aus Header/Query bestimmen (für leere Payloads)
+  const fallbackDeviceId =
+    req.headers['x-limit-d'] ?? reqUrl.searchParams.get('d') ?? 'default';
+  let currentIdentifier = `${authUser}/${fallbackDeviceId}`;
 
-  if (data?._type === 'location' || data?._type === 'transition') {
+  const chunks = [];
+  for await (const chunk of req) {
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+
+  // OwnTracks sendet laut Spezifikation einen leeren Body, wenn ein Freund gelöscht wird
+  if (raw.length > 0) {
+    const data = JSON.parse(raw);
+
     const deviceId =
       req.headers['x-limit-d'] ??
       reqUrl.searchParams.get('d') ??
       data.tid ??
       'default';
 
-    // Schlüssel für devices.json: "<authUser>/<deviceId>" (oder topic ohne "owntracks/")
-    const identifier =
+    currentIdentifier =
       typeof data.topic === 'string' && data.topic.length > 0
         ? data.topic.replace(/^owntracks\//, '')
         : `${authUser}/${deviceId}`;
 
-    const lat = Number(data.lat);
-    const lng = Number(data.lon);
-    const hasFix = Number.isFinite(lat) && Number.isFinite(lng);
-    const speedKmh = Number(data.vel) || 0;
+    if (data?._type === 'location' || data?._type === 'transition') {
+      const lat = Number(data.lat);
+      const lng = Number(data.lon);
+      const hasFix = Number.isFinite(lat) && Number.isFinite(lng);
+      const speedKmh = Number(data.vel) || 0;
 
-    const position = new Position({
-      raw,
-      imei: identifier,
-      lat: hasFix ? lat : -1.0,
-      lng: hasFix ? lng : -1.0,
-      fix: hasFix,
-      date: Number.isFinite(Number(data.tst)) ? new Date(Number(data.tst) * 1000) : new Date(),
-      ele: Math.round(Number(data.alt) || 0),
-      bearing: Number(data.cog) || 0,
-      hdop: Number(data.acc) || 0,
-      speed: {
-        knots: Math.round(speedKmh / 1.852),
-        kmh: Math.round(speedKmh),
-        mph: Math.round(speedKmh / 1.609344),
-      },
-      eventText: 'online',
-    });
+      const position = new Position({
+        raw,
+        imei: currentIdentifier,
+        lat: hasFix ? lat : -1.0,
+        lng: hasFix ? lng : -1.0,
+        fix: hasFix,
+        date: Number.isFinite(Number(data.tst)) ? new Date(Number(data.tst) * 1000) : new Date(),
+        ele: Math.round(Number(data.alt) || 0),
+        bearing: Number(data.cog) || 0,
+        hdop: Number(data.acc) || 0,
+        speed: {
+          knots: Math.round(speedKmh / 1.852),
+          kmh: Math.round(speedKmh),
+          mph: Math.round(speedKmh / 1.609344),
+        },
+        eventText: 'online',
+      });
 
-    await processPosition(position, { extensions: raw });
+      await processPosition(position, { extensions: raw });
+    }
   }
 
-  // OwnTracks erwartet HTTP 200 mit einem JSON-Array (leer oder Remote-Commands)
-  const responseBody = '[]';
+  // Aktive Freunde als JSON-Array an die OwnTracks-App zurückgeben
+  const friendsPayload = buildOwnTracksFriendsResponse(currentIdentifier);
+  const responseBody = JSON.stringify(friendsPayload);
+
   res.writeHead(200, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(responseBody),
