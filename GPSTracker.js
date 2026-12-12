@@ -11,6 +11,47 @@ import devicesConfig from './config/devices.json' with { type: 'json' };
 import Server from './lib/Server.js';
 import { Position } from './lib/Message.js';
 
+
+// console.debug() handler
+if (process.env.DEBUG === 'true') {
+  const originalDebug = console.debug;
+
+  console.debug = (...args) => {
+    // 1. Zeitstempel
+    const timestamp = new Date().toLocaleTimeString('de-DE', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      fractionalSecondDigits: 3
+    });
+
+    // 2. Stack-Zeile des Aufrufers holen
+    const stackLines = new Error().stack.split('\n');
+    const callerLine = stackLines[2] || '';
+
+    // 3. Funktionsnamen extrahieren
+    const funcMatch = callerLine.match(/at (?:async )?([^\s(]+) \(/);
+    const funcName = funcMatch ? funcMatch[1] : 'global';
+
+    // 4. Dateipfad (inkl. file:///) und Zeilennummer extrahieren
+    const locationMatch = callerLine.match(/\(?([^()\s]+):(\d+):\d+\)?$/);
+    let locationInfo = 'unbekannt';
+
+    if (locationMatch) {
+      const fileName = path.basename(locationMatch[1]);
+      const lineNumber = locationMatch[2];
+      locationInfo = `${fileName}:${lineNumber}`;
+    }
+
+    // 5. Ausgabe zusammensetzen
+    originalDebug(`[${timestamp}] [${funcName} -> ${locationInfo}]`, ...args);
+  };
+} else {
+  console.debug = () => {};
+}
+
+
+
 const { Pool } = pg;
 
 // 1. Geräte & aktive Positionen
@@ -78,7 +119,7 @@ function getActiveTrackers() {
 }
 
 ios.on('connection', (socket) => {
-  console.log('socket.io webclient connected (https):', socket.handshake.address);
+  console.debug('socket.io webclient connected (https):', socket.handshake.address);
   socket.emit('status', getActiveTrackers());
 });
 

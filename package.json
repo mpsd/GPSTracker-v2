@@ -8,8 +8,8 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "start": "node --env-file-if-exists=.env server.js",
-    "dev": "node --watch --env-file-if-exists=.env server.js"
+    "start": "node --env-file-if-exists=.env GPSTracker.js",
+    "dev": "node --watch --env-file-if-exists=.env GPSTracker.js"
   },
   "dependencies": {
     "express": "^5.3.0",
