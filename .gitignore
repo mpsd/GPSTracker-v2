@@ -8,10 +8,6 @@ node_modules/
 .env.*
 !.env.example
 
-# SSL-Zertifikate & private Schlüssel
-certs/*.pem
-certs/*.key
-certs/*.crt
 
 # Echte Gerätekonfiguration (falls IMEIs nicht ins Repository sollen)
 config/*.json
@@ -23,8 +19,7 @@ logs/
 npm-debug.log*
 
 # Specific directories
-certs/
-www/
+www
 
 # Betriebssystem & Editoren
 .DS_Store
