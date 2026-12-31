@@ -172,7 +172,8 @@ async function processPosition(position, { extensions = null } = {}) {
 // 5. TCP Tracker Server (Port 5005 + x)
 const trackerServer = new Server({
   heartbeat_interval: 300,
-  tracking_interval: 30, // 30s -> wird als A12,3 an den P99G gesendet
+  timeout: 750,          // 2,5x heartbeat_interval, damit Standby-Tracker nicht getrennt werden
+  tracking_interval: 30, // 30s -> wird als A12,3 an den P99G / MT90 gesendet
   tracker_baseport: 5005,
 });
 
@@ -198,6 +199,14 @@ trackerServer.on('message', (message, tracker) => {
       `[RX <- ${tracker.protocol.NAME} | ${message.imei}] cmd=${message.command} (${message.commandText}) status=${message.event}`
     );
   }
+});
+
+trackerServer.on('timeout', (tracker) => {
+  console.debug(`[TIMEOUT] Verbindung geschlossen für ${tracker.protocol.NAME} | IMEI: ${tracker.imei ?? 'unbekannt'}`);
+});
+
+trackerServer.on('disconnect', (tracker) => {
+  console.debug(`[DISCONNECT] Verbindung beendet (${tracker.protocol.NAME} | IMEI: ${tracker.imei ?? 'unbekannt'})`);
 });
 
 const maintenanceTimer = setInterval(() => {
